@@ -1,0 +1,41 @@
+name: Build PhoneAgent IPA
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-ipa:
+    runs-on: xcode-27
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          sw_vers
+          uname -m
+          xcodebuild -version
+
+      - name: Build device IPA
+        env:
+          SIGNING_P12_BASE64: ${{ secrets.SIGNING_P12_BASE64 }}
+          SIGNING_P12_PASSWORD: ${{ secrets.SIGNING_P12_PASSWORD }}
+          SIGNING_PROFILE_APP_BASE64: ${{ secrets.SIGNING_PROFILE_APP_BASE64 }}
+          SIGNING_PROFILE_ACTIVITY_BASE64: ${{ secrets.SIGNING_PROFILE_ACTIVITY_BASE64 }}
+          SIGNING_EXPORT_METHOD: ${{ secrets.SIGNING_EXPORT_METHOD }}
+        run: bash scripts/build-ipa.sh
+
+      - name: Locate IPA
+        id: ipa
+        run: |
+          ipa="$(ls build/ios/PhoneAgent-*.ipa | head -1)"
+          echo "path=$ipa" >> "$GITHUB_OUTPUT"
+          echo "name=$(basename "$ipa")" >> "$GITHUB_OUTPUT"
+          ls -lh "$ipa"
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: PhoneAgent-ipa
+          path: ${{ steps.ipa.outputs.path }}
+          if-no-files-found: error
