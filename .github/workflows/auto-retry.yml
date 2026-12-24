@@ -1,0 +1,43 @@
+name: Auto Retry Xcode 27 Build
+
+on:
+  workflow_run:
+    workflows: ["Build PhoneAgent (Xcode 27)"]
+    types: [completed]
+
+permissions:
+  actions: write
+
+jobs:
+  retry:
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.head_branch == 'main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Retry when runner queue timed out
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const recent = await github.rest.actions.listWorkflowRunsForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              workflow_id: 'build-ios.yml',
+              branch: 'main',
+              per_page: 10
+            });
+            const failures = recent.data.workflow_runs.filter(r => r.conclusion === 'failure');
+            const successes = recent.data.workflow_runs.filter(r => r.conclusion === 'success');
+            if (successes.length > 0) {
+              core.info('A successful build already exists; no retry needed.');
+              return;
+            }
+            if (failures.length >= 8) {
+              core.info('Reached the retry limit (8); stop retrying.');
+              return;
+            }
+            core.info(`Retrying build (previous failures: ${failures.length})`);
+            await github.rest.actions.createWorkflowDispatch({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              workflow_id: 'build-ios.yml',
+              ref: 'main'
+            });
