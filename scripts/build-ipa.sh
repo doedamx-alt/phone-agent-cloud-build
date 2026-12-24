@@ -8,9 +8,10 @@ if [[ "$(uname -m)" != "arm64" ]]; then
   echo "Xcode 27 only runs on Apple Silicon (arm64). Current architecture: $(uname -m)" >&2
   exit 2
 fi
-if ! xcodebuild -version | grep -q 'Xcode 27'; then
+xcode_version="$(xcodebuild -version)"
+if [[ "$xcode_version" != *"Xcode 27"* ]]; then
   echo "Xcode 27 is required. Current toolchain:" >&2
-  xcodebuild -version >&2
+  echo "$xcode_version" >&2
   exit 2
 fi
 
