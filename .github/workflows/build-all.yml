@@ -1,0 +1,49 @@
+name: Build PhoneAgent All Artifacts
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: xcode-27
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          sw_vers
+          uname -m
+          xcodebuild -version
+
+      - name: Offline checks (protocol + product state)
+        run: bash scripts/check.sh
+
+      - name: Build iOS Simulator app (unsigned)
+        run: bash scripts/build-cloud.sh
+
+      - name: Bundled skills check
+        run: bash scripts/check.sh build/ios/Build/Products/Debug-iphonesimulator/PhoneAgent.app
+
+      - name: Build device IPA (signed if secrets configured)
+        env:
+          SIGNING_P12_BASE64: ${{ secrets.SIGNING_P12_BASE64 }}
+          SIGNING_P12_PASSWORD: ${{ secrets.SIGNING_P12_PASSWORD }}
+          SIGNING_PROFILE_APP_BASE64: ${{ secrets.SIGNING_PROFILE_APP_BASE64 }}
+          SIGNING_PROFILE_ACTIVITY_BASE64: ${{ secrets.SIGNING_PROFILE_ACTIVITY_BASE64 }}
+          SIGNING_EXPORT_METHOD: ${{ secrets.SIGNING_EXPORT_METHOD }}
+        run: bash scripts/build-ipa.sh
+
+      - name: Upload simulator app
+        uses: actions/upload-artifact@v4
+        with:
+          name: PhoneAgent-simulator-unsigned
+          path: build/ios/PhoneAgent.app.zip
+          if-no-files-found: error
+
+      - name: Upload device IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: PhoneAgent-ipa
+          path: build/ios/PhoneAgent-*.ipa
+          if-no-files-found: error
