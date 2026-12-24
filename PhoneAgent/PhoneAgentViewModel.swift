@@ -127,6 +127,11 @@ final class PhoneAgentViewModel: ObservableObject {
     private var manual: Task<Void, Never>?
     private var voicePreparation: Task<Void, Never>?
     private var voiceGeneration = UUID()
+    // 犀客 X1 语音联动（A1000005/0006）会话状态
+    private var phoneTaskSession: UInt32?
+    private var phoneTaskActive = false
+    private var phoneTaskReportedRunning = false
+    private var phoneTaskToken = UUID()
     init() {
         let restoredSettings = SettingsStore.load()
         settings = restoredSettings
@@ -168,6 +173,8 @@ final class PhoneAgentViewModel: ObservableObject {
         AgentActivityControls.handler = { [weak self] taskID, sessionID, control in
             await self?.performActivityControl(taskID: taskID, sessionID: sessionID, control: control)
         }
+        ble.onPhoneTask = { [weak self] task in self?.handlePhoneTask(task) }
+        engine.$phase.removeDuplicates().sink { [weak self] phase in self?.phoneTaskPhaseChanged(phase) }.store(in: &observers)
     }
     private func updateTaskActivity() {
         taskActivity.update(record: engine.currentRecord, phase: engine.phase, step: engine.currentStep, action: engine.executingAction?.label,
@@ -615,5 +622,166 @@ extension PhoneAgentViewModel {
         guard !queueRunning, !queueSwitching, !engine.running, !engine.releasing else { return }
         do { try taskQueue.clear(); queueActiveID = nil; notice = "队列已清除，已执行的实际操作不会撤销" }
         catch { notice = error.localizedDescription }
+    }
+}
+
+// MARK: - 犀客 X1 语音联动（A1000005 任务下发 / A1000006 回执）
+// X1 固件 phone_agent_ble.c 的规则：
+//   · X1 每次下发（start/pause/resume/stop）都会带一个递增的 session id；App 的每条回执都必须带最近一次收到的 id。
+//   · X1 下发后只等约 0.5 秒就向小智返回结果，所以 start 必须先回 accepted，再在后台准备整屏共享/模型并启动现有 AgentEngine。
+//   · 回执 type：1 accepted（待确认/已接收）→ 3 running（执行中）→ 4 completed / 2 failed；status 查询由 X1 根据这些状态回答小智。
+extension PhoneAgentViewModel {
+    func handlePhoneTask(_ task: MouseProtocol.PhoneTask) {
+        phoneTaskSession = task.session
+        switch task.action {
+        case .start:
+            handlePhoneStart(task)
+        case .pause:
+            ble.sendPhoneReply(.accepted, session: task.session)
+            let message = pauseTask()
+            notice = "小智请求暂停：" + message
+        case .resume:
+            ble.sendPhoneReply(.accepted, session: task.session)
+            handlePhoneResume(task)
+        case .stop:
+            phoneTaskActive = false; phoneTaskReportedRunning = false
+            phoneTaskToken = UUID()
+            ble.sendPhoneReply(.accepted, session: task.session)
+            stop()
+            notice = "小智已停止手机任务"
+        }
+    }
+
+    private func phoneUnavailableReason() -> String {
+        if !modelReady { return "请先在 Phone Agent 中配置模型服务" }
+        if !consentReady { return "请先在 Phone Agent 中确认 AI 数据授权" }
+        if settings.toolsOnly == true { return "请先在 Phone Agent 中启用系统工具" }
+        if !capture.running { return "请先在 Phone Agent 中开启整屏共享" }
+        if capture.frame?.fullDisplay != true { return "请在 Phone Agent 中选择整屏共享" }
+        if !settings.previewOnly {
+            if !ble.ready { return "蓝牙鼠标未就绪" }
+            if !calibrationReady { return "请先在 Phone Agent 中完成鼠标定位校准" }
+        }
+        return "手机端尚未准备好"
+    }
+
+    private func handlePhoneStart(_ task: MouseProtocol.PhoneTask) {
+        let text = task.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else {
+            ble.sendPhoneReply(.rejected, session: task.session, note: "任务内容为空")
+            return
+        }
+        guard text.count <= 4000 else {
+            ble.sendPhoneReply(.rejected, session: task.session, note: "任务内容过长")
+            return
+        }
+        // X1 只等约 0.5s，先回 accepted；准备画面/模型放在后台进行。
+        ble.sendPhoneReply(.accepted, session: task.session)
+        phoneTaskActive = false; phoneTaskReportedRunning = false
+        phoneTaskToken = UUID(); let token = phoneTaskToken
+        haltQueue("小智开始新任务")
+        cancelVoicePreparation(message: nil)
+        speech.cancel(); liveCamera.stop(); camera.stop(); conversation.cancel(); voiceMode = nil
+        notice = "小智任务已接收，正在准备执行"
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if self.engine.running || self.engine.hasCurrentTask { self.engine.stop() }
+            let settleDeadline = ProcessInfo.processInfo.systemUptime + 10
+            while !self.engine.executionSettled && ProcessInfo.processInfo.systemUptime < settleDeadline {
+                if token != self.phoneTaskToken { return }
+                try? await Task.sleep(nanoseconds: 50_000_000)
+            }
+            guard token == self.phoneTaskToken else { return }
+            guard self.engine.executionSettled else {
+                self.ble.sendPhoneReply(.failed, session: task.session, note: "上一项任务尚未结束")
+                return
+            }
+            self.engine.discardCurrent()
+            // 给一个有限的自动准备窗口：App 在前台且未共享时尝试拉起整屏共享选择器；其余情况等待用户回到 App。
+            let prepDeadline = ProcessInfo.processInfo.systemUptime + 25
+            var attemptedCapture = self.capture.running || self.capture.waitingForPicker
+            while !self.preparationReady && ProcessInfo.processInfo.systemUptime < prepDeadline {
+                if token != self.phoneTaskToken { return }
+                if UIApplication.shared.applicationState == .active, !self.settings.previewOnly,
+                   !attemptedCapture, !self.capture.running, !self.capture.waitingForPicker {
+                    attemptedCapture = true; self.capture.start()
+                }
+                try? await Task.sleep(nanoseconds: 300_000_000)
+            }
+            guard token == self.phoneTaskToken else { return }
+            guard self.preparationReady, !self.calibrating, !self.executor.calibrationInProgress,
+                  self.recordingAudioOwner == nil else {
+                let reason = self.recordingAudioOwner != nil ? "App 正在录音或语音会话中" : self.phoneUnavailableReason()
+                self.ble.sendPhoneReply(.failed, session: task.session, note: reason)
+                self.notice = "小智任务无法执行：" + reason
+                return
+            }
+            self.goal = text; self.taskPlan = []; self.taskPlanOriginal = ""; self.taskPlanDraftGoal = nil
+            self.phoneTaskActive = true; self.phoneTaskReportedRunning = false
+            self.notice = ""
+            self.engine.start(task: text, settings: self.settings)
+            if !self.engine.running {
+                self.phoneTaskActive = false
+                let reason = self.engine.error.isEmpty ? "手机端无法开始任务" : self.engine.error
+                self.ble.sendPhoneReply(.failed, session: task.session, note: reason)
+                self.notice = "小智任务无法开始：" + reason
+            }
+        }
+    }
+
+    private func handlePhoneResume(_ task: MouseProtocol.PhoneTask) {
+        let token = phoneTaskToken
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let deadline = ProcessInfo.processInfo.systemUptime + 10
+            while !self.engine.executionSettled && ProcessInfo.processInfo.systemUptime < deadline {
+                if token != self.phoneTaskToken { return }
+                try? await Task.sleep(nanoseconds: 50_000_000)
+            }
+            guard token == self.phoneTaskToken else { return }
+            guard self.engine.hasCurrentTask, self.engine.canResume else {
+                self.ble.sendPhoneReply(.failed, session: task.session, note: "当前没有可继续的任务")
+                return
+            }
+            guard self.preparationReady, !self.calibrating, !self.executor.calibrationInProgress else {
+                self.ble.sendPhoneReply(.failed, session: task.session, note: self.phoneUnavailableReason())
+                return
+            }
+            self.phoneTaskActive = true; self.phoneTaskReportedRunning = false
+            self.engine.resume(settings: self.settings, delay: max(2, min(3, self.settings.startDelay)))
+            if !self.engine.running {
+                self.phoneTaskActive = false
+                let reason = self.engine.error.isEmpty ? "无法继续任务" : self.engine.error
+                self.ble.sendPhoneReply(.failed, session: task.session, note: reason)
+            }
+        }
+    }
+
+    /// 把现有 AgentEngine 的阶段映射成 X1 可识别的状态回执。
+    private func phoneTaskPhaseChanged(_ phase: AgentPhase) {
+        guard phoneTaskActive, let session = phoneTaskSession else { return }
+        switch phase {
+        case .preparing, .observing, .acting:
+            guard !phoneTaskReportedRunning else { return }
+            phoneTaskReportedRunning = true
+            ble.sendPhoneReply(.running, session: session)
+        case .completed:
+            phoneTaskActive = false
+            ble.sendPhoneReply(.completed, session: session)
+        case .failed:
+            phoneTaskActive = false
+            ble.sendPhoneReply(.failed, session: session, note: String(engine.error.prefix(120)))
+        case .needsUser:
+            phoneTaskActive = false
+            ble.sendPhoneReply(.failed, session: session, note: "任务需要你在手机上确认")
+        case .stopped:
+            phoneTaskActive = false
+            ble.sendPhoneReply(.failed, session: session, note: "任务已在手机上停止")
+        case .preview:
+            phoneTaskActive = false
+            ble.sendPhoneReply(.failed, session: session, note: "当前为仅预览模式，未实际操作")
+        default:
+            break
+        }
     }
 }

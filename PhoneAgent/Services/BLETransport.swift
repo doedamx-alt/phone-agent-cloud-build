@@ -22,6 +22,11 @@ final class BLETransport: NSObject, ObservableObject, @preconcurrency CBCentralM
     private var command: CBCharacteristic?
     private var statusChar: CBCharacteristic?
     private var taskIndicatorChar: CBCharacteristic?
+    private var phoneTaskChar: CBCharacteristic?
+    private var phoneReplyChar: CBCharacteristic?
+    @Published private(set) var phoneAgentSubscribed = false
+    var onPhoneTask: ((MouseProtocol.PhoneTask) -> Void)?
+    private var phoneSubscribeAttempt = Date.distantPast
     private var desiredIndicator: MouseProtocol.TaskIndicator = .idle
     private var sentIndicator: MouseProtocol.TaskIndicator?
     private var indicatorSentAt = Date.distantPast
@@ -125,6 +130,29 @@ final class BLETransport: NSObject, ObservableObject, @preconcurrency CBCentralM
         // moving, so status polling is reserved for gaps between movements.
         if connected, !pairingInProgress, writer == nil, (pointerMotionTokens.isEmpty || afterBufferedMove),
            let peer, let statusChar { peer.readValue(for: statusChar) }
+        if connected, secureSessionReady, !phoneAgentSubscribed,
+           Date().timeIntervalSince(phoneSubscribeAttempt) >= 3 { enablePhoneAgentChannel() }
+    }
+    /// 订阅犀客 X1 的 A1000005：X1 只有在收到该特征的 CCCD 订阅事件后才会把「03 · App 共享」置为就绪，
+    /// 并把当前连接记为任务通道；同时刷新「Phone Agent 已就绪」状态。旧固件没有该特征时静默跳过。
+    private func enablePhoneAgentChannel() {
+        guard connected, secureSessionReady, let peer, let phoneTaskChar,
+              phoneTaskChar.properties.contains(.notify) || phoneTaskChar.properties.contains(.indicate) else { return }
+        phoneSubscribeAttempt = Date()
+        if !phoneTaskChar.isNotifying {
+            record("Subscribing X1 phone task channel A1000005")
+            peer.setNotifyValue(true, for: phoneTaskChar)
+        }
+    }
+    /// 回执写 A1000006：[0x01, session LE4, type, note...]；X1 用它更新状态机并结束等待确认。
+    func sendPhoneReply(_ reply: MouseProtocol.PhoneReply, session: UInt32, note: String = "") {
+        guard connected, let peer, let phoneReplyChar else {
+            record("Phone reply dropped: reply channel unavailable")
+            return
+        }
+        let packet = MouseProtocol.phoneReplyPacket(reply, session: session, note: note)
+        peer.writeValue(packet, for: phoneReplyChar, type: .withResponse)
+        record("Phone reply type=\(reply.rawValue) session=\(session) bytes=\(packet.count)")
     }
     func setTaskIndicator(_ value: MouseProtocol.TaskIndicator) {
         desiredIndicator = value
@@ -244,7 +272,9 @@ final class BLETransport: NSObject, ObservableObject, @preconcurrency CBCentralM
     private func clear() {
         timeout?.cancel(); connectTimeout?.cancel(); scanTimeout?.cancel(); serviceTimeout?.cancel()
         writer?.resume(throwing: AgentError.message("配件已断开")); writer = nil
-        peer = nil; command = nil; statusChar = nil; taskIndicatorChar = nil; connected = false; status = nil; selectedID = nil
+        peer = nil; command = nil; statusChar = nil; taskIndicatorChar = nil
+        phoneTaskChar = nil; phoneReplyChar = nil; phoneAgentSubscribed = false; phoneSubscribeAttempt = .distantPast
+        connected = false; status = nil; selectedID = nil
         latestStatus = nil; pointerMotionTokens.removeAll()
         pairingInProgress = false; secureSessionReady = false; lastFlags = nil
         desiredIndicator = .idle; sentIndicator = nil; indicatorSentAt = .distantPast
@@ -294,7 +324,8 @@ final class BLETransport: NSObject, ObservableObject, @preconcurrency CBCentralM
         guard p === peer, command != nil,
               invalidatedServices.contains(where: { $0.uuid == MouseProtocol.service }) else { return }
         // Never continue pointer writes with invalidated ATT handles.
-        command = nil; taskIndicatorChar = nil; secureSessionReady = false
+        command = nil; taskIndicatorChar = nil; phoneTaskChar = nil; phoneReplyChar = nil
+        phoneAgentSubscribed = false; secureSessionReady = false
         error = "配件控制服务已更新，请重新连接"
         record("Control service invalidated; disconnecting stale handles")
         central.cancelPeripheralConnection(p)
@@ -306,7 +337,8 @@ final class BLETransport: NSObject, ObservableObject, @preconcurrency CBCentralM
             self.error = error.map { "读取蓝牙服务失败：\($0.localizedDescription)" } ?? "找不到配件控制服务，请确认固件版本。"
             return
         }
-        p.discoverCharacteristics([MouseProtocol.command, MouseProtocol.status, MouseProtocol.taskIndicator], for: service)
+        p.discoverCharacteristics([MouseProtocol.command, MouseProtocol.status, MouseProtocol.taskIndicator,
+                                   MouseProtocol.phoneTask, MouseProtocol.phoneReply], for: service)
     }
     func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
         guard p === peer else { return }
@@ -314,7 +346,9 @@ final class BLETransport: NSObject, ObservableObject, @preconcurrency CBCentralM
         command = service.characteristics?.first(where: { $0.uuid == MouseProtocol.command })
         statusChar = service.characteristics?.first(where: { $0.uuid == MouseProtocol.status })
         taskIndicatorChar = service.characteristics?.first(where: { $0.uuid == MouseProtocol.taskIndicator })
-        record("Task RGB characteristic: \(taskIndicatorChar != nil)")
+        phoneTaskChar = service.characteristics?.first(where: { $0.uuid == MouseProtocol.phoneTask })
+        phoneReplyChar = service.characteristics?.first(where: { $0.uuid == MouseProtocol.phoneReply })
+        record("Task RGB characteristic: \(taskIndicatorChar != nil); X1 phone channel task=\(phoneTaskChar != nil) reply=\(phoneReplyChar != nil)")
         guard error == nil, command?.properties.contains(.write) == true,
               let statusChar, statusChar.properties.contains(.read) else {
             self.error = error.map { "读取配件特征失败：\($0.localizedDescription)" } ?? "控制服务不完整，请检查 ESP32 固件。"
@@ -336,7 +370,7 @@ final class BLETransport: NSObject, ObservableObject, @preconcurrency CBCentralM
                 self.pairingInProgress = false; self.secureSessionReady = true
                 self.record("Secure handshake acknowledged")
                 self.state = "安全连接已建立，正在读取鼠标状态…"
-                self.refresh(); self.flushTaskIndicator()
+                self.refresh(); self.flushTaskIndicator(); self.enablePhoneAgentChannel()
             } catch {
                 guard generation == self.connectionGeneration else { return }
                 self.pairingInProgress = false
@@ -348,10 +382,24 @@ final class BLETransport: NSObject, ObservableObject, @preconcurrency CBCentralM
         }
     }
     func peripheral(_ p: CBPeripheral, didUpdateNotificationStateFor c: CBCharacteristic, error: Error?) {
-        if let error { self.error = error.localizedDescription }; refresh()
+        if let error { self.error = error.localizedDescription }
+        if c.uuid == MouseProtocol.phoneTask {
+            phoneAgentSubscribed = error == nil && c.isNotifying
+            record("X1 phone channel notify=\(c.isNotifying) error=\(String(describing: error))")
+        }
+        refresh()
     }
     func peripheral(_ p: CBPeripheral, didUpdateValueFor c: CBCharacteristic, error: Error?) {
         guard p === peer else { return }
+        if c.uuid == MouseProtocol.phoneTask {
+            guard error == nil, let bytes = c.value, let task = MouseProtocol.PhoneTask(bytes) else {
+                record("X1 phone task payload ignored: \(c.value?.count ?? 0) bytes error=\(String(describing: error))")
+                return
+            }
+            record("X1 phone task action=\(task.action.rawValue) session=\(task.session) chars=\(task.text.count)")
+            onPhoneTask?(task)
+            return
+        }
         if let error { record("Status read failed: \(error)") }
         guard error == nil, c.uuid == MouseProtocol.status, let bytes = c.value, let s = MouseProtocol.Status(bytes) else { return }
         if lastFlags != s.flags {
@@ -379,7 +427,12 @@ final class BLETransport: NSObject, ObservableObject, @preconcurrency CBCentralM
         }
     }
     func peripheral(_ p: CBPeripheral, didWriteValueFor c: CBCharacteristic, error: Error?) {
-        guard p === peer, c.uuid == MouseProtocol.command, let writer else { return }
+        guard p === peer else { return }
+        if c.uuid == MouseProtocol.phoneReply {
+            if let error { record("Phone reply write failed: \(error)") }
+            return
+        }
+        guard c.uuid == MouseProtocol.command, let writer else { return }
         if pairingInProgress || error != nil { record("Write response: \(String(describing: error))") }
         timeout?.cancel(); self.writer = nil
         if let error { self.error = error.localizedDescription; writer.resume(throwing: error) }

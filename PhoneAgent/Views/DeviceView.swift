@@ -27,6 +27,8 @@ struct DeviceView: View {
                             Label(model.ble.keyboardReady ? "蓝牙键盘已就绪" :
                                 (model.ble.status?.keyboardSupported == true ? "等待系统连接键盘" : "配件尚未支持键盘"),
                                 systemImage: "keyboard").font(.caption).foregroundStyle(.secondary)
+                            Label(model.ble.phoneAgentSubscribed ? "小智语音通道已就绪（犀客 X1 03 · App 共享）" : "等待犀客 X1 语音通道（03 · App 共享）…",
+                                systemImage: "waveform").font(.caption).foregroundStyle(.secondary)
                         }
                         HStack {
                             Label(model.ble.ready ? "鼠标已就绪" : "连接中", systemImage: "circle.fill").font(.caption)
