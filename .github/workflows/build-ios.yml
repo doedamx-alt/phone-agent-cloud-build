@@ -1,0 +1,35 @@
+name: Build PhoneAgent (Xcode 27)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: xcode-27
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          sw_vers
+          uname -m
+          xcodebuild -version
+
+      - name: Offline checks (protocol + product state)
+        run: bash scripts/check.sh
+
+      - name: Build iOS Simulator app (unsigned)
+        run: bash scripts/build-cloud.sh
+
+      - name: Bundled skills check
+        run: bash scripts/check.sh build/ios/Build/Products/Debug-iphonesimulator/PhoneAgent.app
+
+      - name: Upload app archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: PhoneAgent-simulator-unsigned
+          path: build/ios/PhoneAgent.app.zip
+          if-no-files-found: error
