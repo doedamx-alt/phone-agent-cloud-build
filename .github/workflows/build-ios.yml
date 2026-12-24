@@ -7,7 +7,7 @@ on:
 
 jobs:
   build:
-    runs-on: xcode-27
+    runs-on: xcode-27-xlarge
     steps:
       - name: Checkout
         uses: actions/checkout@v4
