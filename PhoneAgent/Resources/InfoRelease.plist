@@ -20,6 +20,10 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>LSSupportsOpeningDocumentsInPlace</key>
+	<true/>
+	<key>UIFileSharingEnabled</key>
+	<true/>
 	<key>NSScreenCaptureUsageDescription</key>
 	<string>用于在你开启整屏共享后读取屏幕画面，交给你在 App 内配置的 AI 服务来规划并执行手机操控任务；画面不会另作他用。</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>

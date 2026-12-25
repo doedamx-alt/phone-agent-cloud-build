@@ -637,16 +637,14 @@ extension PhoneAgentViewModel {
         case .start:
             handlePhoneStart(task)
         case .pause:
-            ble.sendPhoneReply(.accepted, session: task.session)
+            // accepted 回执已由 BLETransport 在收到通知时立即发出。
             let message = pauseTask()
             notice = "小智请求暂停：" + message
         case .resume:
-            ble.sendPhoneReply(.accepted, session: task.session)
             handlePhoneResume(task)
         case .stop:
             phoneTaskActive = false; phoneTaskReportedRunning = false
             phoneTaskToken = UUID()
-            ble.sendPhoneReply(.accepted, session: task.session)
             stop()
             notice = "小智已停止手机任务"
         }
@@ -666,17 +664,10 @@ extension PhoneAgentViewModel {
     }
 
     private func handlePhoneStart(_ task: MouseProtocol.PhoneTask) {
+        // 空任务/超长任务的 rejected 以及 accepted 回执，已由 BLETransport 在收到通知时立刻发出，
+        // 避免主线程忙于任务引擎时错过 X1 的约 0.5 秒等待窗口。
         let text = task.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else {
-            ble.sendPhoneReply(.rejected, session: task.session, note: "任务内容为空")
-            return
-        }
-        guard text.count <= 4000 else {
-            ble.sendPhoneReply(.rejected, session: task.session, note: "任务内容过长")
-            return
-        }
-        // X1 只等约 0.5s，先回 accepted；准备画面/模型放在后台进行。
-        ble.sendPhoneReply(.accepted, session: task.session)
+        guard !text.isEmpty, text.count <= 4000 else { return }
         phoneTaskActive = false; phoneTaskReportedRunning = false
         phoneTaskToken = UUID(); let token = phoneTaskToken
         haltQueue("小智开始新任务")
@@ -764,10 +755,10 @@ extension PhoneAgentViewModel {
         case .preparing, .observing, .acting:
             guard !phoneTaskReportedRunning else { return }
             phoneTaskReportedRunning = true
-            ble.sendPhoneReply(.running, session: session)
+            ble.sendPhoneReply(.running, session: session, note: "正在手机上执行任务")
         case .completed:
             phoneTaskActive = false
-            ble.sendPhoneReply(.completed, session: session)
+            ble.sendPhoneReply(.completed, session: session, note: "手机任务已完成")
         case .failed:
             phoneTaskActive = false
             ble.sendPhoneReply(.failed, session: session, note: String(engine.error.prefix(120)))

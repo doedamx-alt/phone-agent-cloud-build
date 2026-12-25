@@ -25,6 +25,8 @@ final class BLETransport: NSObject, ObservableObject, @preconcurrency CBCentralM
     private var phoneTaskChar: CBCharacteristic?
     private var phoneReplyChar: CBCharacteristic?
     @Published private(set) var phoneAgentSubscribed = false
+    @Published private(set) var lastPhoneTaskSummary = ""
+    @Published private(set) var lastPhoneReplySummary = ""
     var onPhoneTask: ((MouseProtocol.PhoneTask) -> Void)?
     private var phoneSubscribeAttempt = Date.distantPast
     private var desiredIndicator: MouseProtocol.TaskIndicator = .idle
@@ -130,8 +132,9 @@ final class BLETransport: NSObject, ObservableObject, @preconcurrency CBCentralM
         // moving, so status polling is reserved for gaps between movements.
         if connected, !pairingInProgress, writer == nil, (pointerMotionTokens.isEmpty || afterBufferedMove),
            let peer, let statusChar { peer.readValue(for: statusChar) }
-        if connected, secureSessionReady, !phoneAgentSubscribed,
-           Date().timeIntervalSince(phoneSubscribeAttempt) >= 3 { enablePhoneAgentChannel() }
+        if connected, secureSessionReady, let phoneTaskChar,
+           !phoneAgentSubscribed || !phoneTaskChar.isNotifying,
+           Date().timeIntervalSince(phoneSubscribeAttempt) >= 1.5 { enablePhoneAgentChannel() }
     }
     /// 订阅犀客 X1 的 A1000005：X1 只有在收到该特征的 CCCD 订阅事件后才会把「03 · App 共享」置为就绪，
     /// 并把当前连接记为任务通道；同时刷新「Phone Agent 已就绪」状态。旧固件没有该特征时静默跳过。
@@ -139,20 +142,56 @@ final class BLETransport: NSObject, ObservableObject, @preconcurrency CBCentralM
         guard connected, secureSessionReady, let peer, let phoneTaskChar,
               phoneTaskChar.properties.contains(.notify) || phoneTaskChar.properties.contains(.indicate) else { return }
         phoneSubscribeAttempt = Date()
-        if !phoneTaskChar.isNotifying {
-            record("Subscribing X1 phone task channel A1000005")
-            peer.setNotifyValue(true, for: phoneTaskChar)
+        if phoneTaskChar.isNotifying {
+            if !phoneAgentSubscribed { phoneAgentSubscribed = true }
+            return
         }
+        record("Subscribing X1 phone task channel A1000005")
+        peer.setNotifyValue(true, for: phoneTaskChar)
     }
     /// 回执写 A1000006：[0x01, session LE4, type, note...]；X1 用它更新状态机并结束等待确认。
     func sendPhoneReply(_ reply: MouseProtocol.PhoneReply, session: UInt32, note: String = "") {
+        let stamp = Date().formatted(date: .omitted, time: .standard)
         guard connected, let peer, let phoneReplyChar else {
+            lastPhoneReplySummary = "\(stamp) 回执 \(Self.replyName(reply)) 未发出：蓝牙或回执通道不可用"
             record("Phone reply dropped: reply channel unavailable")
             return
         }
         let packet = MouseProtocol.phoneReplyPacket(reply, session: session, note: note)
         peer.writeValue(packet, for: phoneReplyChar, type: .withResponse)
+        lastPhoneReplySummary = "\(stamp) 回执 \(Self.replyName(reply)) session=\(session) \(note)"
         record("Phone reply type=\(reply.rawValue) session=\(session) bytes=\(packet.count)")
+    }
+    private static func replyName(_ reply: MouseProtocol.PhoneReply) -> String {
+        switch reply {
+        case .accepted: return "已接收"
+        case .failed: return "失败"
+        case .running: return "执行中"
+        case .completed: return "已完成"
+        case .rejected: return "拒绝"
+        }
+    }
+    private static func actionName(_ action: MouseProtocol.PhoneTask.Action) -> String {
+        switch action {
+        case .start: return "start"
+        case .pause: return "pause"
+        case .resume: return "resume"
+        case .stop: return "stop"
+        }
+    }
+    /// X1 固件在 start 下发后只等约 0.5 秒回执；这里在 BLE 回调里立刻回执，
+    /// 不依赖主线程上的任务引擎/界面是否繁忙。ViewModel 只负责执行与后续 running/completed/failed 回执。
+    private func replyToPhoneTask(_ task: MouseProtocol.PhoneTask) {
+        switch task.action {
+        case .start:
+            let text = task.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if text.isEmpty { sendPhoneReply(.rejected, session: task.session, note: "任务内容为空") }
+            else if text.count > 4000 { sendPhoneReply(.rejected, session: task.session, note: "任务内容过长") }
+            else { sendPhoneReply(.accepted, session: task.session, note: "任务已接收，正在准备执行") }
+        case .pause: sendPhoneReply(.accepted, session: task.session, note: "已收到暂停指令")
+        case .resume: sendPhoneReply(.accepted, session: task.session, note: "已收到继续指令")
+        case .stop: sendPhoneReply(.accepted, session: task.session, note: "已收到停止指令")
+        }
     }
     func setTaskIndicator(_ value: MouseProtocol.TaskIndicator) {
         desiredIndicator = value
@@ -397,6 +436,9 @@ final class BLETransport: NSObject, ObservableObject, @preconcurrency CBCentralM
                 return
             }
             record("X1 phone task action=\(task.action.rawValue) session=\(task.session) chars=\(task.text.count)")
+            let stamp = Date().formatted(date: .omitted, time: .standard)
+            lastPhoneTaskSummary = "\(stamp) 收到 \(Self.actionName(task.action)) session=\(task.session) \(task.text.prefix(24))"
+            replyToPhoneTask(task)
             onPhoneTask?(task)
             return
         }

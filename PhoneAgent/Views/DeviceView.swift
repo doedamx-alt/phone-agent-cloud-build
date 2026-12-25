@@ -29,6 +29,12 @@ struct DeviceView: View {
                                 systemImage: "keyboard").font(.caption).foregroundStyle(.secondary)
                             Label(model.ble.phoneAgentSubscribed ? "小智语音通道已就绪（犀客 X1 03 · App 共享）" : "等待犀客 X1 语音通道（03 · App 共享）…",
                                 systemImage: "waveform").font(.caption).foregroundStyle(.secondary)
+                            if !model.ble.lastPhoneTaskSummary.isEmpty {
+                                Text("最近收到：\(model.ble.lastPhoneTaskSummary)").font(.caption2).foregroundStyle(.secondary)
+                            }
+                            if !model.ble.lastPhoneReplySummary.isEmpty {
+                                Text("最近回执：\(model.ble.lastPhoneReplySummary)").font(.caption2).foregroundStyle(.secondary)
+                            }
                         }
                         HStack {
                             Label(model.ble.ready ? "鼠标已就绪" : "连接中", systemImage: "circle.fill").font(.caption)
