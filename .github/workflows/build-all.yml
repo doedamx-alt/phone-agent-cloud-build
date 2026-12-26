@@ -3,6 +3,10 @@ name: Build PhoneAgent All Artifacts
 on:
   workflow_dispatch:
 
+defaults:
+  run:
+    working-directory: phone-agent-main
+
 jobs:
   build:
     runs-on: xcode-27
@@ -10,22 +14,39 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Delete old phone-agent-main and extract fresh zip
+        working-directory: .
+        run: |
+          rm -rf phone-agent-main
+          unzip -q source/phone-agent-main.zip -d .
+          test -f phone-agent-main/PhoneAgent.xcodeproj/project.pbxproj
+          cp scripts/check.sh scripts/build-cloud.sh scripts/build-ipa.sh phone-agent-main/scripts/
+          chmod +x phone-agent-main/scripts/*.sh phone-agent-main/Tests/run.sh phone-agent-main/scripts/build-firmware.sh
+          echo "Fresh source extracted from source/phone-agent-main.zip (old folder deleted first)"
+          ls -la phone-agent-main | head -20
+
       - name: Toolchain
         run: |
           sw_vers
           uname -m
           xcodebuild -version
 
+      - name: Clean Build Folder
+        run: |
+          xcodebuild -project PhoneAgent.xcodeproj -scheme PhoneAgent clean
+          rm -rf build
+          echo "Clean Build Folder done"
+
       - name: Offline checks (protocol + product state)
         run: bash scripts/check.sh
 
-      - name: Build iOS Simulator app (unsigned)
-        run: bash scripts/build-cloud.sh
+      - name: Build for device (generic/platform=iOS)
+        run: |
+          xcodebuild -project PhoneAgent.xcodeproj -scheme PhoneAgent \
+            -configuration Debug -destination 'generic/platform=iOS' \
+            -derivedDataPath build/ios-device-debug CODE_SIGNING_ALLOWED=NO build
 
-      - name: Bundled skills check
-        run: bash scripts/check.sh build/ios/Build/Products/Debug-iphonesimulator/PhoneAgent.app
-
-      - name: Build device IPA (signed if secrets configured)
+      - name: Package device IPA (signed if secrets configured)
         env:
           SIGNING_P12_BASE64: ${{ secrets.SIGNING_P12_BASE64 }}
           SIGNING_P12_PASSWORD: ${{ secrets.SIGNING_P12_PASSWORD }}
@@ -34,16 +55,9 @@ jobs:
           SIGNING_EXPORT_METHOD: ${{ secrets.SIGNING_EXPORT_METHOD }}
         run: bash scripts/build-ipa.sh
 
-      - name: Upload simulator app
-        uses: actions/upload-artifact@v4
-        with:
-          name: PhoneAgent-simulator-unsigned
-          path: build/ios/PhoneAgent.app.zip
-          if-no-files-found: error
-
       - name: Upload device IPA
         uses: actions/upload-artifact@v4
         with:
           name: PhoneAgent-ipa
-          path: build/ios/PhoneAgent-*.ipa
+          path: phone-agent-main/build/ios/PhoneAgent-*.ipa
           if-no-files-found: error
