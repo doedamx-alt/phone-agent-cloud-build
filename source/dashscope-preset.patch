@@ -1,0 +1,59 @@
+--- a/PhoneAgent/Services/VisionClient.swift
++++ b/PhoneAgent/Services/VisionClient.swift
+@@ -16,6 +16,10 @@
+         func port(_ url: URL) -> Int { url.port ?? (url.scheme == "https" ? 443 : 80) }
+         return original.scheme == target.scheme && original.host?.lowercased() == target.host?.lowercased() && port(original) == port(target)
+     }
++    static func isDashScope(_ url: URL) -> Bool {
++        guard let host = url.host?.lowercased() else { return false }
++        return host == "dashscope.aliyuncs.com" || host.hasSuffix(".maas.aliyuncs.com")
++    }
+ }
+ 
+ private final class ModelRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+@@ -129,6 +133,8 @@
+         let limit = max(1024, min(16384, tokenLimit ?? settings.responseTokenLimit))
+         body[settings.legacyTokenLimit ? "max_tokens" : "max_completion_tokens"] = limit
+         body["stream"] = false
++        // DashScope Qwen-VL structured output requires non-thinking mode for json_object.
++        if ModelEndpointPolicy.isDashScope(url) { body["enable_thinking"] = false }
+         var request = URLRequest(url: url)
+         request.httpMethod = "POST"; request.timeoutInterval = 45
+         request.setValue("Bearer " + apiKey, forHTTPHeaderField: "Authorization")
+@@ -269,6 +275,7 @@
+         if searchPlanFreshness != nil && settings.jsonMode { body["response_format"] = settings.model == "gpt-6-luna" ? WebSearchPlan.responseFormat : ["type": "json_object"] }
+         if researchContext != nil && settings.jsonMode { body["response_format"] = settings.model == "gpt-6-luna" ? WebResearchDecision.responseFormat : ["type": "json_object"] }
+         body[settings.legacyTokenLimit ? "max_tokens" : "max_completion_tokens"] = limit
++        if ModelEndpointPolicy.isDashScope(endpoint) { body["enable_thinking"] = false }
+         // Ordinary answers stay natural language; only structured document drafts opt into JSON.
+         var request = URLRequest(url: endpoint); request.httpMethod = "POST"; request.timeoutInterval = 60
+         request.setValue("Bearer " + apiKey, forHTTPHeaderField: "Authorization")
+--- a/PhoneAgent/Views/SettingsView.swift
++++ b/PhoneAgent/Views/SettingsView.swift
+@@ -166,6 +166,7 @@
+                         Picker("服务商", selection: Binding(get: { providerSelection }, set: { chooseService($0) })) {
+                             Text("OpenAI").tag("openai")
+                             Text("火山方舟").tag("ark")
++                            Text("阿里云百炼").tag("dashscope")
+                             Text("自定义接口").tag("custom")
+                         }.labelsHidden().pickerStyle(.menu)
+                     }
+@@ -389,6 +390,7 @@
+         let host = URLComponents(string: model.settings.endpoint)?.host ?? ""
+         if host == "api.openai.com" { return "openai" }
+         if host == "ark.cn-beijing.volces.com" { return "ark" }
++        if host == "dashscope.aliyuncs.com" || host.hasSuffix(".maas.aliyuncs.com") { return "dashscope" }
+         return "custom"
+     }
+     private func chooseService(_ value: String) {
+@@ -403,6 +405,10 @@
+             model.settings.endpoint = "https://ark.cn-beijing.volces.com/api/v3/chat/completions"
+             model.settings.model = ""; model.settings.providerName = nil
+             model.settings.jsonMode = false; model.settings.legacyTokenLimit = true
++        case "dashscope":
++            model.settings.endpoint = "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
++            model.settings.model = "qwen3-vl-plus"; model.settings.providerName = nil
++            model.settings.jsonMode = true; model.settings.legacyTokenLimit = true
+         default:
+             model.settings.endpoint = ""; model.settings.model = ""; model.settings.providerName = nil
+         }
