@@ -25,6 +25,13 @@ jobs:
           echo "Fresh source extracted from source/phone-agent-main.zip (old folder deleted first)"
           ls -la phone-agent-main | head -20
 
+      - name: Add DashScope preset only (2 files)
+        working-directory: .
+        run: |
+          cp PhoneAgent/Services/VisionClient.swift phone-agent-main/PhoneAgent/Services/VisionClient.swift
+          cp PhoneAgent/Views/SettingsView.swift phone-agent-main/PhoneAgent/Views/SettingsView.swift
+          echo "DashScope preset patched into 2 files; all other source files come from the fresh zip"
+
       - name: Toolchain
         run: |
           sw_vers
